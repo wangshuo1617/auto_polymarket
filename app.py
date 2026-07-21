@@ -25,6 +25,8 @@ from services.monthly_goal_attribution import (
     get_monthly_goal_target_pct,
     get_monthly_goal_realized_summary,
     get_monthly_trade_review_summary,
+    list_reviewable_months,
+    _month_bounds_for_label,
     save_monthly_goal_target_pct,
 )
 from services.entry_review import (
@@ -525,10 +527,24 @@ def api_monthly_goal_realized():
 
 @app.route('/api/monthly_goal/review')
 def api_monthly_goal_review():
-    """按买入时快照复盘本月已实现收益来源与应加权/降权组合。"""
+    """按买入时快照复盘某月已实现收益来源与应加权/降权组合。
+
+    query 参数：
+      profile：账户 profile，默认 analyze
+      month：YYYY-MM，缺省为当前月；非法/未知月份回退到当前月
+    """
     try:
         profile = request.args.get("profile", "analyze")
-        return jsonify(get_monthly_trade_review_summary(profile=profile))
+        month = (request.args.get("month") or "").strip()
+        now = None
+        if month:
+            bounds = _month_bounds_for_label(month)
+            if bounds is not None:
+                # 用该月中旬中午作为 now，驱动 _current_et_month_bounds
+                now = bounds[0] + timedelta(days=14, hours=12)
+        summary = get_monthly_trade_review_summary(profile=profile, now=now)
+        summary["available_months"] = list_reviewable_months(profile=profile)
+        return jsonify(summary)
     except Exception as e:
         logger.exception("api_monthly_goal_review error")
         return jsonify({"error": str(e)}), 500

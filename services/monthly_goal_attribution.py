@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -23,6 +24,9 @@ ACTIONABLE_TIER_LABELS = {
     "high_no": "高价No",
     "mid_no": "中价No",
     "low_yes": "低价Yes",
+    # 辅助复盘档：不参与月度目标分配，仅用于复盘加权/降权
+    "near_barrier_no": "近障碍No",   # No + 距离≤2.5% 或 价格<0.55，高危接刀
+    "far_yes": "远距离Yes",           # Yes + 价格0.08-0.30 + 距离>10%，超距尾部彩票
 }
 
 MONTHLY_GOAL_DEFAULT_TARGET_PCT = 20.0
@@ -94,7 +98,7 @@ MONTHLY_GOAL_MID_NO_ENTRY_RULES = {
     "month_mid": {"allow_distance_pct": 7.0, "block_distance_pct": 5.0},
     "month_end": {"allow_distance_pct": 6.0, "block_distance_pct": 4.5},
 }
-MONTHLY_REVIEW_SNAPSHOT_VERSION = 1
+MONTHLY_REVIEW_SNAPSHOT_VERSION = 2  # v2: 新增 near_barrier_no / far_yes 辅助复盘档
 MONTHLY_REVIEW_DISTANCE_BUCKET_LABELS = {
     "lt_3": "<3%",
     "3_5": "3%-5%",
@@ -193,26 +197,77 @@ def _combine_entry_status(*statuses: str | None) -> str:
 
 
 def _review_bias_by_tier(trade_review_context: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """把复盘结论压成按 tier 的轻量偏置，供候选质量评分使用。"""
+    """把复盘数据压成按 tier 的轻量偏置，供候选质量评分使用。
+
+    偏置来源：全量 worst_combinations / best_combinations（不受展示上限截断），
+    sample_quality=insufficient 的条目跳过（样本不足，不产生强约束）。
+    severity 映射：亏损 combo 按 entry_gate=block → block，否则 → reduce；
+    盈利 combo → add。
+    """
     out: dict[str, dict[str, Any]] = {}
     if not isinstance(trade_review_context, dict):
         return out
-    for item in trade_review_context.get("conclusions") or []:
-        if not isinstance(item, dict):
-            continue
-        group_key = str(item.get("group_key") or "")
-        tier_key = group_key.split("|")[0] if group_key else ""
+
+    def _process(combo: dict, default_severity: str) -> None:
+        if not isinstance(combo, dict):
+            return
+        tier_key = str(combo.get("tier_key") or "")
+        if not tier_key:
+            # 兼容旧格式：从 group_key 里拆 tier_key
+            group_key = str(combo.get("group_key") or combo.get("key") or "")
+            tier_key = group_key.split("|")[0] if group_key else ""
         if tier_key not in ACTIONABLE_TIER_LABELS:
-            continue
-        if str(item.get("sample_quality") or "").lower() == "insufficient":
-            continue
-        severity = str(item.get("severity") or "").lower()
+            return
+        if str(combo.get("sample_quality") or "").lower() == "insufficient":
+            return
+        entry_gate = str(combo.get("entry_gate") or "").lower()
+        if default_severity == "lose":
+            return_pct = combo.get("return_pct")
+            is_heavy_loss = return_pct is not None and float(return_pct) <= -20.0
+            severity = "block" if (entry_gate == "block" or is_heavy_loss) else "reduce"
+        else:
+            # 盈利组合：entry_gate=block 的档位（接刀/超距彩票等）即使这次赚钱也不加权，
+            # 偶然不归零是运气而非 edge，最多中性观察，不产生 add 偏置
+            if entry_gate == "block":
+                return
+            severity = "add"
         current = out.setdefault(tier_key, {"add": 0, "reduce": 0, "block": 0, "labels": []})
-        if severity in {"add", "reduce", "block"}:
-            current[severity] += 1
-            title = str(item.get("title") or "")
-            if title:
-                current["labels"].append(title[:80])
+        current[severity] += 1
+        label = str(combo.get("label") or combo.get("title") or "")
+        if label:
+            current["labels"].append(label[:80])
+
+    for combo in trade_review_context.get("worst_combinations") or []:
+        _process(combo, "lose")
+    for combo in trade_review_context.get("best_combinations") or []:
+        _process(combo, "win")
+    return out
+
+
+# 本月已平仓样本低于该阈值时，评分偏置回退/叠加上月复盘
+MONTHLY_REVIEW_MIN_SAMPLE_FOR_BIAS = 10
+
+
+def _merge_review_bias(
+    primary: dict[str, dict[str, Any]],
+    fallback: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """合并两个 review_bias：primary（本月）优先，fallback（上月）补充本月缺失的 tier。
+
+    对本月已有的 tier 保持本月结论不变；本月没有的 tier 用上月的补上，并在 labels 里
+    标注 '(上月)' 以便追溯来源。
+    """
+    out: dict[str, dict[str, Any]] = {k: dict(v) for k, v in primary.items()}
+    for tier_key, fb in fallback.items():
+        if tier_key in out:
+            continue  # 本月已有该 tier 的结论，不被上月覆盖
+        merged = {
+            "add": fb.get("add", 0),
+            "reduce": fb.get("reduce", 0),
+            "block": fb.get("block", 0),
+            "labels": [f"(上月){lbl}" for lbl in (fb.get("labels") or [])],
+        }
+        out[tier_key] = merged
     return out
 
 
@@ -668,6 +723,116 @@ def ensure_fill_attribution_columns() -> None:
             """
         )
     _ATTRIBUTION_COLUMNS_READY = True
+    _backfill_column_from_snapshot_tier()
+    _backfill_unclassified_tier_snapshots()
+
+
+def _backfill_column_from_snapshot_tier() -> None:
+    """回填 entry_tier_key/label 列：tier_snapshot 已算出 tier_key，但列却为 NULL。
+
+    适用场景：2026-06 起因 poller 游标类型不匹配，build_decision_context_snapshot 抛
+    AttributeError 冒泡到 _insert_fill 的 except，导致 `entry_tier_key = tier_snapshot
+    .get("tier_key")` 从未执行、列保持 NULL（快照本身是对的）。这批数据不需要重算分类，
+    直接把 tier_snapshot 里现成的 tier_key 补写到列即可。函数幂等：只处理列为 NULL 的行。
+    """
+    try:
+        with get_conn(autocommit=False) as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE advisory_chain_fills
+                SET entry_tier_key   = tier_snapshot->>'tier_key',
+                    entry_tier_label = tier_snapshot->>'tier_label'
+                WHERE side = 'buy'
+                  AND entry_tier_key IS NULL
+                  AND tier_snapshot IS NOT NULL
+                  AND (tier_snapshot->>'tier_key') IS NOT NULL
+                """
+            )
+            updated = cur.rowcount
+            conn.commit()
+            if updated:
+                logger.info("backfill_column_from_snapshot_tier: updated %d fills", updated)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("backfill_column_from_snapshot_tier failed: %s", exc)
+
+
+def _backfill_unclassified_tier_snapshots() -> None:
+    """回填 tier_snapshot 里 tier_key=null 的历史 buy fills。
+
+    适用场景：填充了完整 snapshot 但 tier_key 未能归类的旧成交记录（例如 v1 快照中
+    near_barrier_no / far_yes 还没有对应档位时写入的数据）。函数幂等：同一条记录只要
+    review_snapshot_version 已升到当前版本就不再重复处理。
+    """
+    try:
+        with get_conn(autocommit=False) as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, fill_timestamp, price, raw_json, tier_snapshot
+                FROM advisory_chain_fills
+                WHERE side = 'buy'
+                  AND tier_snapshot IS NOT NULL
+                  AND (tier_snapshot->>'tier_key') IS NULL
+                  AND (
+                      (tier_snapshot->>'review_snapshot_version')::int < %s
+                      OR (tier_snapshot->>'review_snapshot_version') IS NULL
+                  )
+                ORDER BY fill_timestamp ASC
+                """,
+                (MONTHLY_REVIEW_SNAPSHOT_VERSION,),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return
+            updated = 0
+            for row in rows:
+                snap = row["tier_snapshot"] or {}
+                # 从已有快照中还原分类所需字段
+                btc_price = snap.get("btc_price")
+                outcome = str(snap.get("outcome") or "")
+                question = str(snap.get("question") or "")
+                fill_price = float(snap.get("fill_price") or row.get("price") or 0.0)
+                as_of_utc_str = snap.get("as_of_utc")
+                end_utc_str = snap.get("end_utc")
+                if not outcome or fill_price <= 0 or not as_of_utc_str:
+                    continue
+                from dateutil.parser import parse as _parse_iso
+                try:
+                    as_of_utc = _parse_iso(as_of_utc_str)
+                    end_utc = _parse_iso(end_utc_str) if end_utc_str else None
+                except Exception:  # noqa: BLE001
+                    continue
+                new_snap = classify_entry_tier(
+                    question=question,
+                    outcome=outcome,
+                    fill_price=fill_price,
+                    btc_price=btc_price,
+                    as_of_utc=as_of_utc,
+                    end_utc=end_utc,
+                )
+                if new_snap.get("tier_key") is None:
+                    # 仍无法归类，至少升级版本号防止重复扫描
+                    new_snap["review_snapshot_version"] = MONTHLY_REVIEW_SNAPSHOT_VERSION
+                cur.execute(
+                    """
+                    UPDATE advisory_chain_fills
+                    SET tier_snapshot    = %s,
+                        entry_tier_key   = %s,
+                        entry_tier_label = %s
+                    WHERE id = %s
+                    """,
+                    (
+                        json_param(new_snap),
+                        new_snap.get("tier_key"),
+                        ACTIONABLE_TIER_LABELS.get(new_snap.get("tier_key") or ""),
+                        row["id"],
+                    ),
+                )
+                updated += 1
+            conn.commit()
+            if updated:
+                logger.info("backfill_unclassified_tier_snapshots: updated %d fills", updated)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("backfill_unclassified_tier_snapshots failed: %s", exc)
 
 
 def _classify_time_phase(days_left_in_month: float) -> tuple[str, str]:
@@ -741,8 +906,15 @@ def _tier_key_for(
             return "high_no"
         if mid_no:
             return "mid_no"
-    if normalized == "yes" and low_yes:
-        return "low_yes"
+        # 近障碍No：距离≤2.5% 或 价格已跌入主战区下沿以下（接刀区）
+        if no_price is not None and (d <= 2.5 or no_price < 0.55):
+            return "near_barrier_no"
+    if normalized == "yes":
+        if low_yes:
+            return "low_yes"
+        # 远距离Yes：价格形态像低价Yes但距离超出主战区上限（超距尾部彩票）
+        if yes_price is not None and 0.08 <= yes_price <= 0.30 and d > 10.0:
+            return "far_yes"
     return None
 
 
@@ -759,6 +931,55 @@ def _current_et_month_bounds(now: datetime | None = None) -> tuple[datetime, dat
 def _monthly_btc_event_slug(month_start_et: datetime) -> str:
     month_name = month_start_et.strftime("%B").lower()
     return f"what-price-will-bitcoin-hit-in-{month_name}-{month_start_et.year}"
+
+
+_MONTH_SLUG_RE = re.compile(r"what-price-will-bitcoin-hit-in-([a-z]+)-(\d{4})$")
+_MONTH_NAME_TO_NUM = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+
+def _month_bounds_for_label(month_label: str) -> tuple[datetime, datetime, str] | None:
+    """把 'YYYY-MM' 解析成 ET 月度边界；非法输入返回 None。"""
+    try:
+        year_str, mon_str = str(month_label).split("-", 1)
+        year, mon = int(year_str), int(mon_str)
+        if not (1 <= mon <= 12):
+            return None
+    except (ValueError, AttributeError):
+        return None
+    # 用该月 15 号中午构造一个 now，交给现有 bounds 逻辑
+    anchor = datetime(year, mon, 15, 12, 0, 0, tzinfo=ET_TIMEZONE)
+    return _current_et_month_bounds(anchor)
+
+
+def list_reviewable_months(*, profile: str = "analyze") -> list[str]:
+    """列出有成交记录、可供复盘的月份（YYYY-MM），按时间倒序。"""
+    ensure_fill_attribution_columns()
+    months: set[str] = set()
+    try:
+        with get_cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT event_slug
+                FROM advisory_chain_fills
+                WHERE profile = %s AND event_slug IS NOT NULL
+                """,
+                (str(profile or "analyze"),),
+            )
+            for row in cur.fetchall():
+                m = _MONTH_SLUG_RE.match(str(row["event_slug"] or ""))
+                if not m:
+                    continue
+                mon_num = _MONTH_NAME_TO_NUM.get(m.group(1))
+                if mon_num:
+                    months.add(f"{int(m.group(2)):04d}-{mon_num:02d}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("list_reviewable_months failed: %s", exc)
+    # 始终包含当前月
+    months.add(_current_et_month_bounds()[2])
+    return sorted(months, reverse=True)
 
 
 def _to_float(value: Any, default: float | None = 0.0) -> float | None:
@@ -1565,12 +1786,18 @@ def classify_entry_tier(
         )
         entry_gate = str(gate.get("status") or "unknown")
         entry_gate_reasons = list(gate.get("reasons") or [])
+    elif tier_key == "near_barrier_no":
+        entry_gate = "block"
+        entry_gate_reasons = ["近障碍No：距离barrier≤2.5%或价格低于主战区下沿，成交时属于高危接刀区"]
+    elif tier_key == "far_yes":
+        entry_gate = "block"
+        entry_gate_reasons = ["远距离Yes：距离>10%超出低价Yes主战区上限，成交时属于超距尾部彩票"]
     elif tier_key:
         entry_gate = "allow"
         entry_gate_reasons = ["成交时符合该档价格/距离/阶段规则"]
     else:
         entry_gate = "unknown"
-        entry_gate_reasons = ["成交时不属于本月目标四档主战区"]
+        entry_gate_reasons = ["成交时不属于本月目标六档主战区"]
     snapshot.update({
         "strike": strike,
         "direction": direction,
@@ -1646,22 +1873,28 @@ def _compact_market_sentiment_context(input_snapshot: dict[str, Any]) -> dict[st
 
 
 def build_decision_context_snapshot(cur, *, profile: str, fill_dt: datetime) -> dict[str, Any] | None:
-    """为成交复盘锁定最近一次 AI 分析的轻量上下文；不复制完整 prompt/输出。"""
+    """为成交复盘锁定最近一次 AI 分析的轻量上下文；不复制完整 prompt/输出。
+
+    注意：调用方传入的 `cur` 可能是普通游标（行为 tuple）。本函数内部需要按列名
+    (`row.get(...)`) 访问，因此在同一连接上另开一个 RealDictCursor 执行查询，
+    避免因游标类型不匹配抛 AttributeError 而静默丢失 decision_context / entry_tier_key。
+    """
     try:
-        cur.execute(
-            """
-            SELECT id, created_at, btc_price, days_left_in_month, input_snapshot
-            FROM recommendation_runs
-            WHERE profile = %s
-              AND status IN ('completed', 'partial')
-              AND created_at <= %s
-              AND created_at >= %s - INTERVAL '72 hours'
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (str(profile or "analyze"), fill_dt, fill_dt),
-        )
-        row = cur.fetchone()
+        with cur.connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as dict_cur:
+            dict_cur.execute(
+                """
+                SELECT id, created_at, btc_price, days_left_in_month, input_snapshot
+                FROM recommendation_runs
+                WHERE profile = %s
+                  AND status IN ('completed', 'partial')
+                  AND created_at <= %s
+                  AND created_at >= %s - INTERVAL '72 hours'
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (str(profile or "analyze"), fill_dt, fill_dt),
+            )
+            row = dict_cur.fetchone()
     except Exception as exc:  # noqa: BLE001
         logger.warning("decision context lookup failed: %s", exc)
         return None
@@ -2086,7 +2319,8 @@ def _build_review_conclusions(combos: list[dict[str, Any]], coverage: dict[str, 
         })
     losing = [c for c in combos if float(c.get("realized_pnl") or 0.0) < -0.01]
     winning = [c for c in combos if float(c.get("realized_pnl") or 0.0) > 0.01]
-    for item in sorted(losing, key=lambda x: float(x.get("gross_loss") or 0.0), reverse=True)[:3]:
+    # 排序：entry_gate=block 的先出（优先曝光最危险模式），同级内再按 gross_loss 降序；全量展示不截断
+    for item in sorted(losing, key=lambda x: (0 if x.get("entry_gate") == "block" else 1, -float(x.get("gross_loss") or 0.0))):
         sample_quality = str(item.get("sample_quality") or "insufficient")
         if sample_quality == "insufficient":
             severity = "monitor"
@@ -2109,12 +2343,21 @@ def _build_review_conclusions(combos: list[dict[str, Any]], coverage: dict[str, 
             "sample_quality": sample_quality,
             "sample_quality_label": item.get("sample_quality_label"),
         })
-    for item in sorted(winning, key=lambda x: float(x.get("realized_pnl") or 0.0), reverse=True)[:2]:
+    for item in sorted(winning, key=lambda x: float(x.get("realized_pnl") or 0.0), reverse=True):
         sample_quality = str(item.get("sample_quality") or "insufficient")
-        severity = "add" if sample_quality != "insufficient" else "info"
+        # block-gate 档位（接刀/超距彩票）即使盈利也不标 add；样本不足也只作观察
+        if str(item.get("entry_gate") or "").lower() == "block":
+            severity = "info"
+            title_prefix = "仅观察（禁区偶然盈利，不加权）"
+        elif sample_quality != "insufficient":
+            severity = "add"
+            title_prefix = "可保留"
+        else:
+            severity = "info"
+            title_prefix = "可保留"
         conclusions.append({
             "severity": severity,
-            "title": f"可保留：{item.get('label')}",
+            "title": f"{title_prefix}：{item.get('label')}",
             "detail": (
                 f"已实现 {item.get('realized_pnl'):+.2f} USDC，"
                 f"回报 {item.get('return_pct') if item.get('return_pct') is not None else '—'}%，"
@@ -2134,7 +2377,8 @@ def _build_review_conclusions(combos: list[dict[str, Any]], coverage: dict[str, 
             "title": "本月已平仓样本不足",
             "detail": "当前复盘主要用于沉淀买入时上下文；等出现更多 sell 成交后会自动生成可加权/降权组合。",
         })
-    return conclusions[:6]
+    # 全量返回，不截断；排序已保证 block/重大亏损在前
+    return conclusions
 
 
 def get_monthly_trade_review_summary(
@@ -2407,11 +2651,11 @@ def get_monthly_trade_review_summary(
         [item for item in combo_groups if float(item.get("realized_pnl") or 0.0) > 0],
         key=lambda item: float(item.get("realized_pnl") or 0.0),
         reverse=True,
-    )[:5]
+    )
     worst_combinations = sorted(
         [item for item in combo_groups if float(item.get("realized_pnl") or 0.0) < 0],
         key=lambda item: float(item.get("realized_pnl") or 0.0),
-    )[:5]
+    )
     coverage = {
         "buy_lot_count": buy_lot_count,
         "current_month_buy_lot_count": current_month_buy_lot_count,
@@ -2470,8 +2714,9 @@ def compact_monthly_trade_review_for_ai(review_summary: dict[str, Any] | None) -
         "summary": review_summary.get("summary"),
         "coverage": review_summary.get("coverage"),
         "conclusions": review_summary.get("conclusions"),
-        "best_combinations": review_summary.get("best_combinations", [])[:3],
-        "worst_combinations": review_summary.get("worst_combinations", [])[:3],
+        # 全量亏损/盈利 combo 列表，不设展示上限；_review_bias_by_tier 从这里读取而非从 conclusions
+        "best_combinations": review_summary.get("best_combinations", []),
+        "worst_combinations": review_summary.get("worst_combinations", []),
     }
 
 
@@ -2503,6 +2748,29 @@ def build_monthly_goal_context(
             trade_review_summary = None
     trade_review_context = compact_monthly_trade_review_for_ai(trade_review_summary)
     review_bias = _review_bias_by_tier(trade_review_context)
+
+    # 月初/样本不足时，叠加上月复盘：评分偏置回退上月，并把上月复盘作为 prior 传给 AI
+    current_matched = 0
+    if isinstance(trade_review_summary, dict):
+        current_matched = int((trade_review_summary.get("coverage") or {}).get("matched_trade_count") or 0)
+    prior_month_context = None
+    prior_month_bias_applied = False
+    try:
+        prior_now = _current_et_month_bounds()[0] - timedelta(days=1)  # 落在上一个月
+        prior_summary = get_monthly_trade_review_summary(profile=profile, now=prior_now)
+        prior_month_context = compact_monthly_trade_review_for_ai(prior_summary)
+        if current_matched < MONTHLY_REVIEW_MIN_SAMPLE_FOR_BIAS and prior_month_context:
+            prior_bias = _review_bias_by_tier(prior_month_context)
+            review_bias = _merge_review_bias(review_bias, prior_bias)
+            prior_month_bias_applied = bool(prior_bias)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("prior month review unavailable: %s", exc)
+
+    if isinstance(trade_review_context, dict):
+        trade_review_context["prior_month_review"] = prior_month_context
+        trade_review_context["prior_month_bias_applied"] = prior_month_bias_applied
+        trade_review_context["current_month_sample_sufficient"] = current_matched >= MONTHLY_REVIEW_MIN_SAMPLE_FOR_BIAS
+
     base = max(0.0, _to_float(base_value, 0.0) or 0.0)
     pct = max(0.0, _to_float(target_pct, MONTHLY_GOAL_DEFAULT_TARGET_PCT) or 0.0)
     total_target_profit = base * pct / 100.0 if base > 0 and pct > 0 else None

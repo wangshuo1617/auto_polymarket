@@ -177,11 +177,18 @@ def _insert_fill(cur, item: dict, wallet: str, profile: str) -> str:
                 price=price,
                 btc_price=btc_price,
             )
-            decision_context = build_decision_context_snapshot(cur, profile=profile, fill_dt=fill_dt)
-            if decision_context:
-                tier_snapshot["decision_context"] = decision_context
+            # 先锁定档位归因，再补 decision_context：decision_context 查询失败
+            # 绝不能连带丢掉 entry_tier_key/label（曾因游标类型不匹配静默丢失）。
             entry_tier_key = tier_snapshot.get("tier_key")
             entry_tier_label = tier_snapshot.get("tier_label")
+            try:
+                decision_context = build_decision_context_snapshot(cur, profile=profile, fill_dt=fill_dt)
+                if decision_context:
+                    tier_snapshot["decision_context"] = decision_context
+            except Exception as ctx_exc:  # noqa: BLE001
+                logger.warning(
+                    "decision_context attach failed tx=%s log=%s: %s", tx_hash, log_index, ctx_exc
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("fill tier attribution failed tx=%s log=%s: %s", tx_hash, log_index, exc)
     cur.execute(

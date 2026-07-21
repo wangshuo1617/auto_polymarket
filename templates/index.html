@@ -522,6 +522,7 @@
         let manualPendingPanelExpanded = false;
         let monthlyGoalExposureExpanded = false;
         let monthlyGoalReviewTradesExpanded = false;
+        let monthlyGoalReviewMonth = '';  // '' = 当前月；YYYY-MM = 历史月
         let fastSignalConfirmState = { direction: 'NEUTRAL', sinceMs: 0 };
         let latestBalanceSummary = null;
         let latestEventsData = null;
@@ -931,7 +932,8 @@
         }
 
         function loadMonthlyGoalReview() {
-            fetchJsonSafe('/api/monthly_goal/review')
+            const qs = monthlyGoalReviewMonth ? ('?month=' + encodeURIComponent(monthlyGoalReviewMonth)) : '';
+            fetchJsonSafe('/api/monthly_goal/review' + qs)
                 .then(data => {
                     if (data && !data.error) {
                         monthlyGoalTradeReview = data;
@@ -944,6 +946,12 @@
                     monthlyGoalTradeReview = { error: error.message || String(error) };
                     renderMonthlyGoal();
                 });
+        }
+
+        function onMonthlyGoalReviewMonthChange(value) {
+            monthlyGoalReviewMonth = value || '';
+            monthlyGoalReviewTradesExpanded = false;
+            loadMonthlyGoalReview();
         }
 
         function loadMonthlyGoalSettings() {
@@ -1777,14 +1785,26 @@
                     + '<thead><tr><th>组合</th><th>平仓</th><th>样本</th><th>已实现</th><th>最差单笔</th><th>回报</th><th>胜率</th></tr></thead>'
                     + '<tbody>' + comboRows + '</tbody></table></div>'
                 : '<div class="text-muted small mt-2">暂无可排序组合。</div>';
+            const availableMonths = Array.isArray(review.available_months) ? review.available_months : [];
+            const currentMonthLabel = review.month_label || '';
+            const selectedMonth = monthlyGoalReviewMonth || currentMonthLabel;
+            const monthOptionsHtml = availableMonths.map(m => {
+                const isCurrent = (m === currentMonthLabel && !monthlyGoalReviewMonth) || (m === monthlyGoalReviewMonth);
+                const suffix = (m === availableMonths[0]) ? ' (最新)' : '';
+                return '<option value="' + escapeHtml(m) + '"' + (m === selectedMonth ? ' selected' : '') + '>' + escapeHtml(m) + suffix + '</option>';
+            }).join('');
+            const monthSelectorHtml = availableMonths.length
+                ? '<select class="form-select form-select-sm d-inline-block" style="width:auto;min-width:120px" '
+                    + 'onchange="onMonthlyGoalReviewMonthChange(this.value)">' + monthOptionsHtml + '</select>'
+                : '';
             return '<div class="card shadow-sm mb-3"><div class="card-body">'
                 + '<div class="d-flex flex-wrap justify-content-between gap-2 mb-2">'
-                + '<div><h2 class="h5 mb-1">本月复盘结论</h2>'
-                + '<div class="text-muted small">作用：把每笔买入时的阶段、距离、entry gate 和最近 AI 市场情绪快照，与后续 sell 的 FIFO 收益对应起来，找出该加权/降权的组合。</div></div>'
+                + '<div class="d-flex align-items-center gap-2"><h2 class="h5 mb-0">月度复盘结论</h2>' + monthSelectorHtml + '</div>'
                 + '<div class="text-end small text-muted">' + escapeHtml(review.month_label || '') + ' · 快照覆盖 '
                 + (coverage.buy_snapshot_coverage_pct != null ? Number(coverage.buy_snapshot_coverage_pct).toFixed(0) + '%' : '—')
                 + ' · AI情绪覆盖 ' + (coverage.ai_context_coverage_pct != null ? Number(coverage.ai_context_coverage_pct).toFixed(0) + '%' : '—')
                 + '</div></div>'
+                + '<div class="text-muted small mb-2">作用：把每笔买入时的阶段、距离、entry gate 和最近 AI 市场情绪快照，与后续 sell 的 FIFO 收益对应起来，找出该加权/降权的组合。可切换月份查看历史复盘。</div>'
                 + '<div class="row g-2 mb-2">'
                 + '<div class="col-6 col-md"><div class="monthly-goal-kpi"><div class="label">复盘已实现</div><div class="value ' + (Number(summary.realized_pnl || 0) >= 0 ? 'text-success' : 'text-danger') + '">' + formatMoneyNum(summary.realized_pnl) + '</div></div></div>'
                 + '<div class="col-6 col-md"><div class="monthly-goal-kpi"><div class="label">复盘回报</div><div class="value">' + (summary.return_pct != null ? Number(summary.return_pct).toFixed(1) + '%' : '—') + '</div></div></div>'
