@@ -95,6 +95,41 @@ REPORT_INTERVAL = 3600
 GEMINI_MODEL_ID = os.getenv("GEMINI_MODEL_ID")
 
 
+def _normalize_openai_base_url(raw: str | None) -> str:
+    """规范化 OpenAI 兼容代理 base_url。
+
+    OpenAI SDK 会在 base_url 之后拼接 `/chat/completions`，因此 base_url
+    必须以 `/v1` 结尾，否则命中代理根路径 404。允许用户在 .env 里只写
+    `https://api.147ai.cn/` 或 `https://api.147ai.cn`，这里统一补齐。
+    """
+    url = (raw or "").strip() or "https://api.147ai.cn/"
+    url = url.rstrip("/")
+    if not url.endswith("/v1"):
+        url = url + "/v1"
+    return url
+
+
+# DeepSeek-V4-Pro (147ai OpenAI 兼容代理)。position analyze 已从 Google genai
+# 迁移到该端点：
+# - DEEPSEEK_BASE_URL: 代理 base url，末尾自动补 /v1
+# - DEEPSEEK_API_KEY:  代理 sk 密钥（回退 OPENAI_API_KEY）
+# - DEEPSEEK_MODEL_ID: 主分析模型 id
+DEEPSEEK_BASE_URL = _normalize_openai_base_url(
+    _first_non_empty(os.getenv("DEEPSEEK_BASE_URL"), os.getenv("OPENAI_BASE_URL"))
+)
+DEEPSEEK_API_KEY = _first_non_empty(
+    os.getenv("DEEPSEEK_API_KEY"), os.getenv("OPENAI_API_KEY")
+)
+DEEPSEEK_MODEL_ID = _first_non_empty(os.getenv("DEEPSEEK_MODEL_ID"), "deepseek-v4-pro")
+
+# Tavily 实时搜索（独立 REST API，非 OpenAI 兼容），用于 grounding 两段式的
+# 联网新闻检索，替代原 Gemini Google Search Grounding。
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+TAVILY_SEARCH_URL = _first_non_empty(
+    os.getenv("TAVILY_SEARCH_URL"), "https://api.tavily.com/search"
+)
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:

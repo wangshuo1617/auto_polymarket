@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-from config import TO_EMAIL, GEMINI_MODEL_ID
+from config import TO_EMAIL, DEEPSEEK_MODEL_ID
 from data.polymarket import get_positions, get_open_orders, get_event_situation, get_balance_allowance
 from data.binance import get_btc_price, get_4h_klines_data, get_1d_klines_data
 from data.deribit import get_btc_dvol
@@ -801,7 +801,7 @@ if __name__ == "__main__":
         trigger_type=(os.environ.get("ANALYZE_TRIGGER_TYPE") or "scheduled").strip() or "scheduled",
         trigger_reason=(os.environ.get("ANALYZE_TRIGGER_REASON") or "").strip() or None,
         operator_intent=(os.environ.get("OPERATOR_INTENT") or "").strip() or None,
-        model_id=GEMINI_MODEL_ID,
+        model_id=DEEPSEEK_MODEL_ID,
         prompt_family=prompt_metadata["prompt_family"],
         prompt_version=prompt_metadata["prompt_version"],
         system_prompt_hash=prompt_metadata["system_prompt_hash"],
@@ -837,7 +837,7 @@ if __name__ == "__main__":
         analysis_kind="position_analyze",
         profile=ANALYZE_PROFILE,
         source_run_id=run_id,
-        model_id=GEMINI_MODEL_ID,
+        model_id=DEEPSEEK_MODEL_ID,
         prompt_family=prompt_metadata["prompt_family"],
         prompt_version=prompt_metadata["prompt_version"],
         system_prompt_hash=prompt_metadata["system_prompt_hash"],
@@ -870,7 +870,7 @@ if __name__ == "__main__":
             "RSI 24h 指标 (Binance K 线计算)",
             "稳定币宏观流动性 (DeFiLlama)",
             "历史推荐记忆与上一期分析报告",
-            "AI 模型：Gemini + Google Search 实时检索",
+            "AI 模型：DeepSeek-V4-Pro + Tavily 实时检索",
         ],
     }
     email_content = generate_html_template(analyze_result, meta=report_meta)

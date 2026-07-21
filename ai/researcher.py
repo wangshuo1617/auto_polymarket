@@ -1,15 +1,17 @@
 """
-Gemini Researcher Module for Polymarket Analysis
-Uses Google Gemini API with Google Search Grounding for market research.
+Researcher Module for Polymarket Analysis (DeepSeek-V4-Pro / 147ai 代理)。
+
+已从 Google genai SDK 迁移到 OpenAI 兼容端点 + Tavily 联网搜索:
+- 市场分析 (analyze_market_with_grounding) 采用两段式:
+  ① Tavily 抓实时新闻 + 来源 URL;
+  ② DeepSeek 主模型用 json_object 做结构化分析, 把搜索结果注入 prompt。
+- PathView shadow (analyze_pathview_for_advisory) 不需要联网, 直接主模型单调用。
 """
-import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, Optional
-from google import genai
-from google.genai import types
 
-from config import GOOGLE_API_KEY, GEMINI_MODEL_ID
+from ai.openai_client import chat_json, tavily_search
 from ai.prompts import (
     RESPONSE_SCHEMA,
     get_system_instruction,
@@ -77,15 +79,33 @@ def _ensure_news_factors_from_grounding(result: Dict[str, Any], sources: list[di
         btc_prediction["新闻驱动因子"] = fallback_items
 
 
-# Initialize the Gemini client
-def _get_client():
-    """Initialize and return the Gemini client."""
-    if not GOOGLE_API_KEY:
-        raise ValueError("GOOGLE_API_KEY is not set. Please check your .env file.")
-    
-    # Initialize client with API key directly
-    client = genai.Client(api_key=GOOGLE_API_KEY)
-    return client
+def _gather_news(query: str) -> tuple[str, list[dict]]:
+    """搜索阶段: 调 Tavily 抓实时新闻 + 来源。失败则返回空, 不阻断主分析。"""
+    try:
+        return tavily_search(query, max_results=5)
+    except Exception:
+        # 搜索失败不应让整个分析挂掉; 主模型仍可基于内部知识与输入数据输出,
+        # 后续 _ensure_news_factors_from_grounding 兜底补来源。
+        return "", []
+
+
+def _augment_prompt_with_news(user_prompt: str, news_text: str, sources: list[dict]) -> str:
+    """把搜索阶段的新闻正文与来源 URL 注入主模型 user prompt。"""
+    if not news_text and not sources:
+        return user_prompt
+    src_lines = "\n".join(
+        f"- {str(s.get('title') or '').strip()}: {str(s.get('url') or '').strip()}"
+        for s in _dedupe_grounding_sources(sources)
+    )
+    block = (
+        "\n\n# 外部实时检索结果 (来自 Tavily 联网搜索, 用于校准新闻驱动因子)\n"
+        "请把下列检索到的新闻/事件作为『BTC短期预测.新闻驱动因子』的来源依据, "
+        "为每条相关因子填写真实可访问的来源URL (取自下方列表), 不要编造URL。\n"
+        f"## 检索正文\n{news_text or '（无正文）'}\n"
+        f"## 来源列表\n{src_lines or '（无来源）'}\n"
+    )
+    return user_prompt + block
+
 
 def analyze_market_with_grounding(
     polymarket_status: list,
@@ -112,25 +132,8 @@ def analyze_market_with_grounding(
     
     # Get current date for temporal context
     current_date = datetime.now(ET_TIMEZONE).strftime("%Y-%m-%d")
-    
-    # Initialize client
-    client = _get_client()
-    
-    # Use provided model_id or default from config
-    model = GEMINI_MODEL_ID
-    
-    # Configure generation with Google Search Grounding
-    # Enable Google Search Grounding tool
-    grounding_tool = types.Tool(google_search=types.GoogleSearch())
-    
-    config = types.GenerateContentConfig(
-        system_instruction=get_system_instruction(current_date, monthly_target=monthly_target),
-        tools=[grounding_tool],  # Enable Google Search Grounding
-        response_schema=RESPONSE_SCHEMA,  # Structured output
-        temperature=0.4,  # 金融分析需要一致性，低温优于高温
-        max_output_tokens=16384,
-    )
-    
+
+    system_instruction = get_system_instruction(current_date, monthly_target=monthly_target)
     user_prompt = get_user_prompt(
         polymarket_status,
         btc_4h_k_data,
@@ -147,58 +150,26 @@ def analyze_market_with_grounding(
         operator_intent=operator_intent,
     )
 
-    try:        
-        # Generate content with grounding
-        response = client.models.generate_content(
-            model=model,
-            contents=user_prompt,
-            config=config
+    try:
+        # 阶段①: Tavily 联网搜索 BTC 实时新闻与来源
+        news_text, sources = _gather_news(
+            f"Latest Bitcoin (BTC) price-moving news and macro/crypto headlines as of {current_date}. "
+            "Include ETF flows, regulation, macro, and notable on-chain or market events."
         )
-        
-        # Extract the text response
-        response_text = response.text
-        
-        # Extract grounding sources if available
-        sources = []
-        try:
-            if hasattr(response, 'candidates') and response.candidates:
-                candidate = response.candidates[0]
-                if hasattr(candidate, 'grounding_metadata'):
-                    grounding_metadata = candidate.grounding_metadata
-                    if hasattr(grounding_metadata, 'grounding_chunks'):
-                        for chunk in grounding_metadata.grounding_chunks:
-                            if hasattr(chunk, 'web'):
-                                web = chunk.web
-                                if hasattr(web, 'uri'):
-                                    sources.append({
-                                        "url": web.uri,
-                                        "title": getattr(web, 'title', ''),
-                                    })
-        except Exception as e:
-            # If source extraction fails, continue without sources
-            pass
-        
-        # Parse JSON response
-        try:
-            result = json.loads(response_text)
-        except json.JSONDecodeError:
-            # If response is not valid JSON, try to extract JSON from markdown code blocks
-            if "```json" in response_text:
-                json_start = response_text.find("```json") + 7
-                json_end = response_text.find("```", json_start)
-                response_text = response_text[json_start:json_end].strip()
-            elif "```" in response_text:
-                json_start = response_text.find("```") + 3
-                json_end = response_text.find("```", json_start)
-                response_text = response_text[json_start:json_end].strip()
-            
-            result = json.loads(response_text)
-        
+        # 阶段②: DeepSeek 主模型结构化分析, 注入搜索结果
+        augmented_prompt = _augment_prompt_with_news(user_prompt, news_text, sources)
+        result = chat_json(
+            system=system_instruction,
+            user=augmented_prompt,
+            schema=RESPONSE_SCHEMA,
+            temperature=0.4,  # 金融分析需要一致性，低温优于高温
+            max_tokens=16384,
+        )
         _ensure_news_factors_from_grounding(result, sources)
         return result
-        
+
     except Exception as e:
-        raise Exception(f"Error calling Gemini API: {str(e)}") from e
+        raise Exception(f"Error calling analysis API: {str(e)}") from e
 
 
 def analyze_pathview_for_advisory(
@@ -220,14 +191,6 @@ def analyze_pathview_for_advisory(
     """B3: AI PathView shadow estimator. Returns parsed JSON dict matching
     PATHVIEW_AI_SCHEMA. Caller must validate via pathview_validator before
     persisting. NEVER drives production trading."""
-    client = _get_client()
-    config = types.GenerateContentConfig(
-        system_instruction=get_pathview_ai_system_instruction(),
-        response_mime_type="application/json",
-        response_schema=PATHVIEW_AI_SCHEMA,
-        temperature=temperature,
-        max_output_tokens=max_output_tokens,
-    )
     user_prompt = get_pathview_ai_user_prompt(
         batch_id=batch_id,
         batch_as_of_utc=batch_as_of_utc,
@@ -241,21 +204,10 @@ def analyze_pathview_for_advisory(
         baseline_fair_by_token=baseline_fair_by_token,
         market_context=market_context or {},
     )
-    response = client.models.generate_content(
-        model=GEMINI_MODEL_ID,
-        contents=user_prompt,
-        config=config,
+    return chat_json(
+        system=get_pathview_ai_system_instruction(),
+        user=user_prompt,
+        schema=PATHVIEW_AI_SCHEMA,
+        temperature=temperature,
+        max_tokens=max_output_tokens,
     )
-    text = response.text
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        if "```json" in text:
-            s = text.find("```json") + 7
-            e = text.find("```", s)
-            text = text[s:e].strip()
-        elif "```" in text:
-            s = text.find("```") + 3
-            e = text.find("```", s)
-            text = text[s:e].strip()
-        return json.loads(text)
