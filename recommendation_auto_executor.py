@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import select
 import signal
 import socket
 import sys
@@ -723,13 +724,58 @@ def main() -> int:
                 time.sleep(1)
         logger.info("manual_pending share-price 轮询退出")
 
+    def _immediate_listen_loop() -> None:
+        """LISTEN manual_pending_immediate: dashboard 下 immediate 单即被唤醒,
+        无需等 5s 轮询。用独立长连接(不占连接池),断线自动重连;
+        任何异常都退化到 share-poll 轮询兜底,不影响正确性。
+        """
+        import psycopg2
+        from config import PG_DSN
+        channel = _mpo.IMMEDIATE_NOTIFY_CHANNEL
+        logger.info("manual_pending immediate LISTEN 启动 channel=%s", channel)
+        while not stop["flag"]:
+            conn = None
+            try:
+                conn = psycopg2.connect(PG_DSN)
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute(f'LISTEN "{channel}"')
+                logger.info("immediate LISTEN 已连接")
+                while not stop["flag"]:
+                    if select.select([conn], [], [], 5) == ([], [], []):
+                        continue  # 5s 超时,回头检查 stop 标志
+                    conn.poll()
+                    had = bool(conn.notifies)
+                    conn.notifies.clear()
+                    if had:
+                        logger.info("收到 immediate NOTIFY,立即处理 manual_pending")
+                        try:
+                            _process_manual_pending()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("immediate NOTIFY 处理 manual_pending 失败")
+            except Exception:  # noqa: BLE001
+                if not stop["flag"]:
+                    logger.exception("immediate LISTEN 连接异常,3s 后重连")
+                    time.sleep(3)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        logger.info("manual_pending immediate LISTEN 退出")
+
     watcher = BinanceBTCPriceWatcher(symbol="btcusdt", callback=_on_btc)
     watcher.start()
 
     stop = {"flag": False}
 
-    share_thread = __import__("threading").Thread(target=_share_poll_loop, name="mpo-share-poll", daemon=True)
+    _threading = __import__("threading")
+    share_thread = _threading.Thread(target=_share_poll_loop, name="mpo-share-poll", daemon=True)
     share_thread.start()
+
+    immediate_thread = _threading.Thread(target=_immediate_listen_loop, name="mpo-immediate-listen", daemon=True)
+    immediate_thread.start()
 
     def _handle_signal(signum, frame):  # noqa: ARG001
         logger.info("收到信号 %s,准备退出", signum)

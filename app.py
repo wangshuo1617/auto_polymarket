@@ -1285,11 +1285,16 @@ def api_manual_pending_plan():
         return jsonify({'error': f'写入失败: {e}'}), 500
     logger.info("manual pending plan created: plan_id=%s items=%s",
                 rows[0].get('plan_id'), len(rows))
+    root_immediate = str((parsed_items[0] or {}).get('trigger_kind') or '') == 'immediate'
+    if root_immediate:
+        msg = f'已提交立即执行 plan_id={rows[0].get("plan_id")}, 共 {len(rows)} 档 (executor 已即时唤醒)'
+    else:
+        msg = f'已排队联动计划 plan_id={rows[0].get("plan_id")}, 共 {len(rows)} 档'
     return jsonify({
         'queued': True,
         'plan_id': rows[0].get('plan_id'),
         'items': rows,
-        'message': f'已排队联动计划 plan_id={rows[0].get("plan_id")}, 共 {len(rows)} 档',
+        'message': msg,
     })
 
 

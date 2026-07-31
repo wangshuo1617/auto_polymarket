@@ -54,6 +54,9 @@ VALID_SIZE_TYPES = ("shares", "usdc", "pct_balance", "pct_position")
 VALID_PRICE_TYPES = ("absolute", "market", "cost_pct")
 DEFAULT_EXPIRY_HOURS = 24
 
+# executor 监听此 channel;有新的 immediate 单入库即被唤醒,无需等 5s 轮询
+IMMEDIATE_NOTIFY_CHANNEL = "manual_pending_immediate"
+
 _table_ready = False
 _table_lock = threading.Lock()
 
@@ -260,6 +263,7 @@ def insert_plan(
     ensure_table()
     now = datetime.now(timezone.utc)
     written: list[dict] = []
+    has_immediate_root = False
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             plan_id: Optional[int] = None
@@ -320,6 +324,9 @@ def insert_plan(
                 if trigger_kind == "immediate":
                     trigger_threshold = None
                     trigger_pct = None
+                    # 无父档的 immediate 单可立即触发;有父档的要等父档 fill,走轮询即可
+                    if parent_id is None:
+                        has_immediate_root = True
 
                 # btc_abs 触发时同时写 trigger_btc_price 兼容旧列展示
                 trigger_btc_price = None
@@ -358,6 +365,16 @@ def insert_plan(
                     )
                     row = cur.fetchone()
                 written.append(_row_to_dict(row))
+            # 事务内发 NOTIFY:随本次 commit 一起投递,executor 收到后立即处理该 plan。
+            # 只对无父档的 immediate 单唤醒;失败不影响下单(仍有 5s 轮询兜底)。
+            if has_immediate_root and plan_id is not None:
+                try:
+                    cur.execute(
+                        "SELECT pg_notify(%s, %s)",
+                        (IMMEDIATE_NOTIFY_CHANNEL, str(plan_id)),
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning("insert_plan pg_notify 失败 plan_id=%s (轮询兜底)", plan_id)
     return written
 
 
