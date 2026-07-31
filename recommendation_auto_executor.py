@@ -40,6 +40,7 @@ from data.polymarket import (
     get_positions,
     get_order_detail,
     get_last_order_error,
+    get_market_metadata,
 )  # noqa: E402
 from services.shared.watchers import BinanceBTCPriceWatcher  # noqa: E402
 from services.recommendation_db import RecommendationDB  # noqa: E402
@@ -364,19 +365,40 @@ def main() -> int:
             return round(pos_shares * sv / 100.0, 2), f"position={pos_shares}*{sv}%"
         raise ValueError(f"未知 size_spec.type={st}")
 
+    def _resolve_price_bounds(market_id: str) -> tuple[float, float, int]:
+        """按市场真实 minimum_tick_size 返回 (min_price, max_price, price_digits)。
+
+        Polymarket CLOB 合法价区间为 [tick, 1 - tick];tick 决定小数位数。
+        取不到元数据时保守回退到 0.01 tick(即 [0.01, 0.99])。
+        """
+        tick = 0.01
+        try:
+            meta = get_market_metadata(market_id, profile=AUTO_EXECUTOR_PM_PROFILE)
+            if meta and meta.get("minimum_tick_size") is not None:
+                cand = float(meta["minimum_tick_size"])
+                if cand > 0:
+                    tick = cand
+        except Exception:  # noqa: BLE001
+            logger.warning("[_resolve_price] 取 tick_size 失败 market_id=%s,回退 tick=0.01", market_id)
+        # 0.01->2, 0.001->3, 0.0001->4 ...
+        price_digits = max(2, len(f"{tick:.10f}".rstrip("0").split(".")[1]))
+        return tick, round(1.0 - tick, price_digits), price_digits
+
     def _resolve_price_at_fire(
         *,
         action: str,
         token_id: str,
+        market_id: str,
         price_spec: dict,
         parent_fill_price: Optional[float] = None,
         fallback_price: float = 0.5,
     ) -> tuple[float, str]:
         """根据 price_spec 在 fire 瞬间计算 limit price,返回 (price, debug_info)。"""
+        lo, hi, digits = _resolve_price_bounds(market_id)
         pt = (price_spec or {}).get("type") or "absolute"
         if pt == "absolute":
             v = float(price_spec.get("value") or fallback_price)
-            return round(max(0.01, min(0.99, v)), 3), f"abs={v}"
+            return round(max(lo, min(hi, v)), digits), f"abs={v}"
         if pt == "market":
             offset = float(price_spec.get("offset") or 0.0)
             try:
@@ -387,14 +409,14 @@ def main() -> int:
             ref = q.get("best_ask") if action == "buy" else q.get("best_bid")
             if not ref or ref <= 0:
                 raise ValueError(f"market mode 无法取到 best_{'ask' if action=='buy' else 'bid'}")
-            computed = round(float(ref) + offset, 3)
-            return max(0.01, min(0.99, computed)), f"market:{'ask' if action=='buy' else 'bid'}={ref}+{offset}"
+            computed = round(float(ref) + offset, digits)
+            return max(lo, min(hi, computed)), f"market:{'ask' if action=='buy' else 'bid'}={ref}+{offset}"
         if pt == "cost_pct":
             if parent_fill_price is None or parent_fill_price <= 0:
                 raise ValueError("cost_pct price 需要 parent_fill_price")
             pct = float(price_spec.get("value") or 0)
-            computed = round(parent_fill_price * (1.0 + pct / 100.0), 3)
-            return max(0.01, min(0.99, computed)), f"cost={parent_fill_price}*(1+{pct}%)"
+            computed = round(parent_fill_price * (1.0 + pct / 100.0), digits)
+            return max(lo, min(hi, computed)), f"cost={parent_fill_price}*(1+{pct}%)"
         raise ValueError(f"未知 price_spec.type={pt}")
 
     def _extract_fill_snapshot(
@@ -493,6 +515,7 @@ def main() -> int:
                 limit_price, price_dbg = _resolve_price_at_fire(
                     action=action,
                     token_id=token_id,
+                    market_id=market_id,
                     price_spec=price_spec,
                     parent_fill_price=parent_fill_price,
                     fallback_price=float(claimed.get('price') or 0.5),
