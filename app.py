@@ -1603,6 +1603,78 @@ def api_open_order_edit():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route('/api/buy_advisory_check', methods=['POST'])
+def api_buy_advisory_check():
+    """手动新建买单的事前复盘：给出该笔交易的 entry_tier 与 entry_gate (allow/caution/block)。
+
+    仅用于前端弹窗提示与二次确认，不落库、不拦截；真正的下单仍由 /api/buy 或
+    /api/manual_pending/plan 处理。近障碍No / 超距远价Yes 等命中 block，
+    未达正常门槛 / 短线朝 barrier 移动命中 caution。
+    """
+    data = request.get_json(silent=True) or {}
+    market_id = str(data.get('market_id') or '').strip()
+    token_id = str(data.get('token_id') or '').strip()
+    price = data.get('price')
+    if not market_id or not token_id or price is None:
+        return jsonify({'error': 'market_id/token_id/price 必填'}), 400
+    try:
+        fill_price = float(price)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'price 非法'}), 400
+
+    def _skip(reason: str, http: int = 200):
+        # 无法可靠识别时返回 unknown，让前端只提示不硬拦
+        return jsonify({
+            'entry_gate': 'unknown',
+            'tier_key': None,
+            'tier_label': None,
+            'entry_gate_reasons': [reason],
+            'question': '',
+            'outcome': '',
+        }), http
+
+    try:
+        market = get_client(APP_PM_PROFILE).get_market(market_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("buy_advisory_check get_market failed: market_id=%s err=%s", market_id, exc)
+        return _skip(f'获取市场信息失败，跳过复盘: {exc}')
+
+    question = str(market.get('question') or '')
+    outcome = None
+    for tok in market.get('tokens') or []:
+        if str(tok.get('token_id') or '') == token_id:
+            outcome = str(tok.get('outcome') or '')
+            break
+    if not outcome:
+        return _skip('无法在该市场匹配 token 的 outcome，跳过复盘')
+
+    end_utc = None
+    end_raw = market.get('end_date_iso') or market.get('end_date')
+    if end_raw:
+        try:
+            end_utc = datetime.fromisoformat(str(end_raw).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            end_utc = None
+
+    try:
+        btc_price = float(get_btc_price())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("buy_advisory_check get_btc_price failed: %s", exc)
+        btc_price = None
+
+    snapshot = classify_entry_tier(
+        question=question,
+        outcome=outcome,
+        fill_price=fill_price,
+        btc_price=btc_price,
+        as_of_utc=datetime.now(timezone.utc),
+        end_utc=end_utc,
+    )
+    snapshot['question'] = question
+    snapshot['outcome'] = outcome
+    return jsonify(snapshot)
+
+
 @app.route('/api/buy', methods=['POST'])
 def api_buy():
     data = request.json or {}

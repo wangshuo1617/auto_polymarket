@@ -13,6 +13,30 @@
             max-width: 1100px;
             margin: 0 auto;
         }
+        .risk-warning-banner {
+            background: #b00020;
+            color: #fff;
+            border: 3px solid #7a0016;
+            border-radius: 12px;
+            padding: 14px 18px;
+            margin-bottom: 18px;
+            box-shadow: 0 4px 14px rgba(176, 0, 32, 0.35);
+        }
+        .risk-warning-title {
+            font-size: clamp(1.15rem, 2.6vw, 1.55rem);
+            font-weight: 800;
+            letter-spacing: 0.3px;
+            line-height: 1.3;
+        }
+        .risk-warning-body {
+            margin-top: 6px;
+            font-size: clamp(0.9rem, 2vw, 1.05rem);
+            line-height: 1.45;
+            opacity: 0.97;
+        }
+        .risk-warning-body strong {
+            color: #ffe27a;
+        }
         .dashboard-title {
             font-size: clamp(1.45rem, 3vw, 2.25rem);
             margin-bottom: 0;
@@ -180,6 +204,13 @@
 </head>
 <body>
     <div class="container-fluid px-3 px-md-4 py-3 py-md-4 dashboard-shell">
+        <div class="risk-warning-banner" role="alert">
+            <div class="risk-warning-title">⚠️ 坚决不能碰临近解决的 NO（近障碍 NO）</div>
+            <div class="risk-warning-body">
+                为了赚 500 刀，损失了 3000 刀。本月本来 +10%，结果变成 -6%。
+                <strong>不要为了微小的确定性收益去承担巨大的尾部风险。</strong>
+            </div>
+        </div>
         <div class="dashboard-topbar">
             <div class="d-flex justify-content-between align-items-start gap-2">
                 <h1 class="dashboard-title">
@@ -370,6 +401,7 @@
                             <small class="text-muted small mt-1">仅在主档为 <strong>buy</strong> 时可用；子档可按 <strong>BTC 1m收盘触达</strong>、<strong>share 相对 cost ±%</strong> 或 <strong>持有超时</strong> 触发卖出。</small>
                         </div>
                     </form>
+                    <div id="advisoryReview" class="mt-2" style="display:none;"></div>
                 </div>
                 <div class="modal-footer">
                     <div id="orderSubmitError" class="text-danger small me-auto" style="display:none; max-width: 60%; white-space: pre-wrap; word-break: break-word;"></div>
@@ -513,6 +545,8 @@
     <script>
         let currentAction = null;
         let currentData = null;
+        // 手动买单事前复盘状态：仅当 review 已通过(或已勾选确认)且与本次下单参数匹配时才放行
+        let advisoryReviewState = null; // { key, gate, ack }
         let recommendationFeedbackModal = null;
         let dashboardTargetBaseValue = null;
         let dashboardPhaseLabel = _currentEtMonthPhase().label;
@@ -4238,6 +4272,7 @@
         function resetOrderModal() {
             const errBox = document.getElementById('orderSubmitError');
             if (errBox) { errBox.textContent = ''; errBox.style.display = 'none'; }
+            resetAdvisoryReview();
             document.getElementById('chainedRowsContainer').innerHTML = '';
             const mainRow = document.getElementById('orderMainRow');
             const badge = mainRow.querySelector('#orderMainActionBadge');
@@ -4313,7 +4348,99 @@
         // 初始化 main row 监听
         _row_setupListeners(document.getElementById('orderMainRow'), false);
 
-        document.getElementById('submitOrder').addEventListener('click', function() {
+        // ============ 手动买单事前复盘 ============
+        function resetAdvisoryReview() {
+            advisoryReviewState = null;
+            const box = document.getElementById('advisoryReview');
+            if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+        }
+
+        function _advisoryKey(marketId, tokenId, price) {
+            return [marketId || '', tokenId || '', Number(price)].join('|');
+        }
+
+        function _advisoryGateMeta(gate) {
+            switch (gate) {
+                case 'block':   return { cls: 'danger',  icon: '⛔', title: '复盘结论：BLOCK（高危，坚决不碰）' };
+                case 'caution': return { cls: 'warning', icon: '⚠️', title: '复盘结论：CAUTION（需谨慎，小仓/更强确认）' };
+                case 'allow':   return { cls: 'success', icon: '✅', title: '复盘结论：ALLOW（符合主战区规则）' };
+                default:        return { cls: 'secondary', icon: 'ℹ️', title: '复盘结论：未识别（无法归入六档主战区）' };
+            }
+        }
+
+        function renderAdvisoryReview(snap) {
+            const box = document.getElementById('advisoryReview');
+            const gate = String(snap.entry_gate || 'unknown');
+            const meta = _advisoryGateMeta(gate);
+            const needAck = (gate === 'block' || gate === 'caution');
+            const tierLine = snap.tier_label || snap.tier_key || '未归入主战区';
+            const dist = (snap.distance_pct != null) ? ('，距 barrier ' + Number(snap.distance_pct).toFixed(1) + '%') : '';
+            const reasons = Array.isArray(snap.entry_gate_reasons) ? snap.entry_gate_reasons : [];
+            let html = ''
+                + '<div class="alert alert-' + meta.cls + ' mb-2 py-2 px-3">'
+                +   '<div class="fw-bold">' + meta.icon + ' ' + escapeHtml(meta.title) + '</div>'
+                +   '<div class="small mt-1">分层：' + escapeHtml(String(tierLine)) + escapeHtml(dist)
+                +     '　|　' + escapeHtml(String(snap.outcome || '')) + ' @ ' + escapeHtml(String(snap.question || '')) + '</div>';
+            if (reasons.length) {
+                html += '<ul class="small mb-0 mt-1 ps-3">'
+                     + reasons.map(r => '<li>' + escapeHtml(String(r)) + '</li>').join('')
+                     + '</ul>';
+            }
+            html += '</div>';
+            if (needAck) {
+                html += '<div class="form-check">'
+                     +   '<input class="form-check-input" type="checkbox" id="advisoryAckChk">'
+                     +   '<label class="form-check-label small fw-bold text-' + meta.cls + '" for="advisoryAckChk">'
+                     +     '我已知晓该笔属于 <strong>' + gate.toUpperCase() + '</strong>，仍坚持下单（二次确认）'
+                     +   '</label>'
+                     + '</div>';
+            } else {
+                html += '<div class="small text-muted">该笔非 block/caution，可直接再次点击 Submit 确认下单。</div>';
+            }
+            box.innerHTML = html;
+            box.style.display = 'block';
+            const chk = document.getElementById('advisoryAckChk');
+            if (chk) {
+                chk.addEventListener('change', () => {
+                    if (advisoryReviewState) advisoryReviewState.ack = chk.checked;
+                });
+            }
+        }
+
+        // 返回 true 表示可以继续下单；false 表示已拦截(展示复盘/等待二次确认)
+        async function ensureAdvisoryClearedForBuy(marketId, tokenId, price, showError, setBusy) {
+            const key = _advisoryKey(marketId, tokenId, price);
+            // 已复盘且 key 匹配
+            if (advisoryReviewState && advisoryReviewState.key === key) {
+                if (advisoryReviewState.gate === 'block' || advisoryReviewState.gate === 'caution') {
+                    if (!advisoryReviewState.ack) {
+                        showError('该笔为 ' + advisoryReviewState.gate.toUpperCase() + '，请先勾选二次确认再下单。');
+                        return false;
+                    }
+                }
+                return true; // allow/unknown 已展示过，或 block/caution 已勾选
+            }
+            // 首次：拉复盘
+            setBusy(true);
+            let snap;
+            try {
+                snap = await fetchJsonSafe('/api/buy_advisory_check', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ market_id: marketId, token_id: tokenId, price: Number(price) }),
+                });
+            } catch (e) {
+                // 复盘失败不硬拦，退化为 unknown 提示并放行(下一次点击)
+                snap = { entry_gate: 'unknown', entry_gate_reasons: ['复盘检查失败：' + (e.message || e) + '（不阻塞，可再次点击下单）'] };
+            } finally {
+                setBusy(false);
+            }
+            advisoryReviewState = { key: key, gate: String(snap.entry_gate || 'unknown'), ack: false };
+            renderAdvisoryReview(snap);
+            return false; // 首次一律先展示，等用户再次点击/勾选
+        }
+
+        document.getElementById('submitOrder').addEventListener('click', async function() {
             const submitBtn = this;
             if (submitBtn.disabled) { return; }
             const spinner = document.getElementById('submitOrderSpinner');
@@ -4335,6 +4462,19 @@
             const chainedRows = Array.from(document.getElementById('chainedRowsContainer').children);
             const mainKind = mainRow.querySelector('.row-trigger-kind').value;
             const isImmediate = mainKind === 'immediate' && chainedRows.length === 0;
+
+            // 手动买单事前复盘门槛：仅对手动 buy(非推荐执行)生效。
+            // 首次点击 Submit 会先拉复盘并展示；block/caution 需勾选二次确认，
+            // allow/unknown 需再点一次 Submit。市价单无固定限价，用当前 share 价近似。
+            if (currentAction === 'buy' && !(currentData && currentData.recommendation_item_id)) {
+                const priceType = mainRow.querySelector('.row-price-type').value;
+                let checkPrice = parseFloat(mainRow.querySelector('.row-price-value').value);
+                if (priceType === 'absolute' && checkPrice > 0 && checkPrice < 1) {
+                    const cleared = await ensureAdvisoryClearedForBuy(
+                        currentData.market_id, currentData.token_id, checkPrice, showError, setBusy);
+                    if (!cleared) { return; }
+                }
+            }
 
             // 推荐执行项保持旧的立即下单路径；普通订单统一走 pending executor，
             // 这样 immediate 也能使用百分比 sizing 和联动子档。
