@@ -8,6 +8,11 @@ import calendar
 import fcntl
 import hashlib
 import logging
+import socket
+
+# 全局兜底：任何未显式设置 timeout 的网络请求(含 TLS 握手)最多阻塞 30s，
+# 避免单个卡死的请求永久持有 position_analyze.lock 导致后续所有定时报告被跳过。
+socket.setdefaulttimeout(30)
 from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo

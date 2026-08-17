@@ -21,11 +21,16 @@ def get_market_sentiment_and_funding() -> dict:
 
     # 1. 恐惧贪婪指数
     fear_greed_url = "https://api.alternative.me/fng/"
-    response = requests.get(fear_greed_url)
-    response.raise_for_status()
-    fng_data = response.json()["data"][0]
-    fng_value = int(fng_data["value"])
-    fng_status = fng_data["value_classification"]
+    fng_value = 0
+    fng_status = "Unknown"
+    try:
+        response = requests.get(fear_greed_url, timeout=10)
+        response.raise_for_status()
+        fng_data = response.json()["data"][0]
+        fng_value = int(fng_data["value"])
+        fng_status = fng_data["value_classification"]
+    except Exception as e:
+        print(f"恐惧贪婪指数获取失败: {e}")
     fng_interpretations = {
         "Extreme Fear": "市场极度恐慌，可能是买入机会",
         "Fear": "市场情绪偏弱，恐慌正在蔓延",
